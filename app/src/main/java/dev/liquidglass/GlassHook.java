@@ -13,10 +13,9 @@ import de.robv.android.xposed.XposedHelpers;
 import de.robv.android.xposed.callbacks.XC_LoadPackage;
 
 /**
- * Applies a liquid-glass look to the HiOS 17 control center inside System UI.
- * Effects: edge refraction (AGSL shader), a light blur, and a glossy rim.
- * Target views are matched by class name; every match is logged with prefix "LG:"
- * so the matching can be tuned from LSPosed logs.
+ * Applies a liquid-glass look to the HiOS 17 control center panel inside System UI.
+ * Only large views (the panel itself) are changed; small icons are skipped.
+ * Matches are logged with prefix "LG:" so they can be checked in LSPosed logs.
  */
 public class GlassHook implements IXposedHookLoadPackage {
 
@@ -24,12 +23,16 @@ public class GlassHook implements IXposedHookLoadPackage {
     private static final int APPLIED_TAG = 0x7f0c4c47; // resource-style key (must be >= 0x02000000)
 
     // Tuning
-    private static final float REFRACTION = 0.18f;   // lens strength at the edges (high)
-    private static final float BLUR_RADIUS = 22f;    // px, content blur (high)
-    private static final int RIM_ALPHA_TOP = 210;     // 0-255
+    private static final float REFRACTION = 0.18f;   // lens strength at the edges
+    private static final float BLUR_RADIUS = 22f;    // px, content blur
+    private static final int RIM_ALPHA_TOP = 210;    // 0-255
     private static final int RIM_ALPHA_BOTTOM = 70;
     private static final float RIM_WIDTH_DP = 2.5f;
     private static final float CORNER_DP = 36f;
+
+    // Size filter: only views at least this wide (percent of screen) and this tall (dp)
+    private static final int MIN_WIDTH_PERCENT = 70;
+    private static final int MIN_HEIGHT_DP = 300;
 
     private static final String AGSL =
             "uniform shader content;\n"
@@ -56,16 +59,25 @@ public class GlassHook implements IXposedHookLoadPackage {
         XposedHelpers.findAndHookMethod(View.class, "onAttachedToWindow", new XC_MethodHook() {
             @Override
             protected void afterHookedMethod(MethodHookParam param) {
-                try {
-                    View v = (View) param.thisObject;
-                    String name = v.getClass().getName();
-                    if (!isControlCenter(name)) return;
-                    if (Boolean.TRUE.equals(v.getTag(APPLIED_TAG))) return;
-                    applyGlass(v);
-                    XposedBridge.log(TAG + "applied to " + name);
-                } catch (Throwable t) {
-                    XposedBridge.log(TAG + "error: " + t);
-                }
+                final View v = (View) param.thisObject;
+                final String name = v.getClass().getName();
+                if (!isControlCenter(name)) return;
+                if (Boolean.TRUE.equals(v.getTag(APPLIED_TAG))) return;
+
+                // Wait for layout so the size is known before deciding.
+                v.post(() -> {
+                    try {
+                        if (Boolean.TRUE.equals(v.getTag(APPLIED_TAG))) return;
+                        float density = v.getResources().getDisplayMetrics().density;
+                        int screenW = v.getResources().getDisplayMetrics().widthPixels;
+                        if (v.getWidth() * 100 < screenW * MIN_WIDTH_PERCENT) return;
+                        if (v.getHeight() < MIN_HEIGHT_DP * density) return;
+                        applyGlass(v);
+                        XposedBridge.log(TAG + "applied to " + name + " " + v.getWidth() + "x" + v.getHeight());
+                    } catch (Throwable t) {
+                        XposedBridge.log(TAG + "error: " + t);
+                    }
+                });
             }
         });
     }
@@ -81,8 +93,7 @@ public class GlassHook implements IXposedHookLoadPackage {
 
         // Refraction + blur as one render effect (Android 13+ / API 33).
         RuntimeShader shader = new RuntimeShader(AGSL);
-        shader.setFloatUniform("size", v.getWidth() > 0 ? v.getWidth() : 1080f,
-                v.getHeight() > 0 ? v.getHeight() : 2400f);
+        shader.setFloatUniform("size", (float) v.getWidth(), (float) v.getHeight());
         shader.setFloatUniform("strength", REFRACTION);
         RenderEffect refract = RenderEffect.createRuntimeShaderEffect(shader, "content");
         RenderEffect blur = RenderEffect.createBlurEffect(BLUR_RADIUS, BLUR_RADIUS, Shader.TileMode.CLAMP);
